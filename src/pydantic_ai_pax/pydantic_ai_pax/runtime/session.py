@@ -2970,7 +2970,6 @@ class Session(Generic[DepsT, OutputT]):
         try:
             await self._stream_events(ctx, events)
         finally:
-            self._accepting_steering = False
             self._run_context = None
 
     async def _stream_events(self, ctx: RunContext[DepsT], events: AsyncIterable[AgentStreamEvent]) -> None:
@@ -3004,7 +3003,6 @@ class Session(Generic[DepsT, OutputT]):
             if self.on_stream_event is not None:
                 await self.on_stream_event(event)
             yield event
-        self._accepting_steering = False
         self._run_context = None
 
     def _report_new_response(

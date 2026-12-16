@@ -19,6 +19,7 @@ from rich.text import Text
 from termflow.ansi.utils import visible_length
 
 from pydantic_ai import Agent
+from pydantic_ai.capabilities import ProcessHistory
 from pydantic_ai.messages import (
     BinaryContent,
     ModelMessage,
@@ -1011,6 +1012,66 @@ async def test_busy_delivery_waits_for_tools_and_reaches_next_feasible_model_req
         if mode == 'after-turn':
             assert await live.read() == 'new direction'
         assert live.queued_messages == ()
+
+
+@pytest.mark.parametrize('older_entries', [False, True])
+async def test_checkpoint_delivery_accepts_steering_between_nodes_after_tool_turn(older_entries: bool) -> None:
+    """Steering remains accepted between a finished tool stream and the next model request."""
+    between_requests, release_next = anyio.Event(), anyio.Event()
+    calls = 0
+    seen: list[list[ModelMessage]] = []
+
+    async def model(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+        seen.append(list(messages))
+        if len(seen) == 1:
+            yield {0: DeltaToolCall(name='work', json_args='{}')}
+        else:
+            yield 'done'
+
+    async def hold_before_second_request(messages: list[ModelMessage]) -> list[ModelMessage]:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            between_requests.set()
+            await release_next.wait()
+        return messages
+
+    agent = Agent(FunctionModel(stream_function=model), capabilities=[ProcessHistory(hold_before_second_request)])
+
+    @agent.tool_plain
+    async def work() -> str:
+        return 'tool done'
+
+    session = Session(agent, deps=None)
+    async with editor() as (live, _, _):
+        live.busy_delivery = lambda: 'next-checkpoint'
+        live.steer = session.steer
+
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(live.interrupts.run, session.prompt('start'))
+            await between_requests.wait()
+            if older_entries:
+                live.submit('older')
+            live.feed('paste', 'between steps')
+            live.feed('enter')
+            if older_entries:
+                await anyio.lowlevel.checkpoint()
+                live.feed('s')
+            assert 'Cannot steer; nothing was sent.' not in live.notice
+            assert 'Next checkpoint (sent to active run): between steps' in live.notice
+            release_next.set()
+        if older_entries:
+            assert await live.read() == 'older'
+
+    assert len(seen) >= 2
+    prompts = [
+        part.content
+        for message in seen[-1]
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, UserPromptPart)
+    ]
+    assert 'between steps' in prompts
 
 
 @pytest.mark.parametrize('text', ['/help', '!echo explicit', 'clear', '!!interactive'])
